@@ -9,6 +9,13 @@ export class EndpointTimeoutError extends Error {
   }
 }
 
+export class EndpointResponseTooLargeError extends PermanentDeliveryError {
+  constructor(public readonly maxBytes: number) {
+    super("Endpoint response size limit exceeded");
+    this.name = "EndpointResponseTooLargeError";
+  }
+}
+
 function target(step: Pick<EndpointMethod, "method" | "endpoint">): string {
   return `${step.method ?? "GET"} endpoint ${sanitizeEndpoint(step.endpoint)}`;
 }
@@ -20,6 +27,9 @@ export function httpFailure(step: EndpointMethod, status: number): string {
 export function requestFailure(step: EndpointMethod, error: unknown): string {
   const prefix = target(step);
   if (error instanceof EndpointTimeoutError) return `${prefix} timed out after ${error.timeoutMs} ms`;
+  if (error instanceof EndpointResponseTooLargeError) {
+    return `${prefix} exceeded the response limit of ${error.maxBytes} bytes`;
+  }
   const data = error as { code?: unknown; type?: unknown; name?: unknown } | null;
   const code = typeof data?.code === "string" ? data.code : "";
   const categories: Record<string, string> = {

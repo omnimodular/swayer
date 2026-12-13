@@ -73,6 +73,8 @@ include the pipeline status and individual step responses.
 Swayer invokes each external endpoint once per delivery; it does not retry
 failed requests internally. Transport errors, timeouts, HTTP 408/429, and 5xx
 responses are retryable by the caller. Other definitive 4xx failures are permanent.
+Oversized responses from steps and prechecks are permanent failures. Terminal
+hook failures retain their existing retryable pipeline outcome.
 
 Optional `events.precheck`, `events.success`, `events.retry`, and `events.failure`
 hooks specify a `method`, `endpoint`, and optional `headers` and `body`. Retryable
@@ -84,7 +86,8 @@ outcomes invoke `retry`; permanent failures invoke `failure`.
 | --- | --- | --- |
 | `SWAYER_CONFIG_HOST` | `127.0.0.1` | Listen address; use `0.0.0.0` inside a container. |
 | `SWAYER_CONFIG_PORT` | `5000` | HTTP listen port. |
-| `SWAYER_ENDPOINT_TIMEOUT_MS` | `135000` | Deadline for each endpoint invocation, in milliseconds. |
+| `SWAYER_ENDPOINT_TIMEOUT_MS` | `135000` | Total deadline for each endpoint invocation, including reading its response body, in milliseconds. |
+| `SWAYER_ENDPOINT_MAX_RESPONSE_BYTES` | `16777216` | Maximum decoded response body size per endpoint invocation, in bytes. |
 | `SWAYER_LOG_SUCCESS` | Disabled | Set to `true`, `1`, or `yes` to log successful pipeline summaries. |
 
 `GET /` and `GET /health` return service status. `GET /metrics` exposes Prometheus

@@ -1,4 +1,6 @@
-import { EndpointTimeoutError } from "./request-errors.js";
+import { addAbortSignal, Readable } from "node:stream";
+import type { Response } from "node-fetch";
+import { EndpointResponseTooLargeError, EndpointTimeoutError } from "./request-errors.js";
 import ProcessorContext from "./context.js";
 import { deleteHeader, EndpointMethod, getHeader, PipelineHeaders } from "./pipeline.js";
 import Platform from "./platform.js";
@@ -12,6 +14,35 @@ export function endpointTimeoutMs(): number {
   return value;
 }
 
+function endpointMaxResponseBytes(): number {
+  const value = Number(process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES ?? 16 * 1024 * 1024);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new PermanentDeliveryError("SWAYER_ENDPOINT_MAX_RESPONSE_BYTES must be a positive integer");
+  }
+  return value;
+}
+
+async function readResponseBody(res: Response, maxResponseBytes: number): Promise<Buffer> {
+  if (res.size === maxResponseBytes) return Buffer.from(await res.arrayBuffer());
+
+  // node-fetch does not propagate its size option to data: URLs. Other fetch
+  // implementations may also construct their own Response without the limit.
+  const body = res.body as Readable | null;
+  if (!body) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of body) {
+    const buffer = Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > maxResponseBytes) {
+      body.destroy();
+      throw new EndpointResponseTooLargeError(maxResponseBytes);
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks, bytes);
+}
+
 async function fetchOnce(
   step: EndpointMethod,
   headers: PipelineHeaders,
@@ -20,6 +51,7 @@ async function fetchOnce(
   executionSignal?: AbortSignal,
 ) {
   const timeoutMs = endpointTimeoutMs();
+  const maxResponseBytes = endpointMaxResponseBytes();
   const controller = new AbortController();
   const abortExecution = () => controller.abort(executionSignal?.reason);
   if (executionSignal?.aborted) {
@@ -35,15 +67,29 @@ async function fetchOnce(
   try {
     // One fetch per pipeline delivery is intentional. The queue redelivers an
     // unknown outcome; retrying here would multiply attempts across layers.
-    return await platform.fetch(step.endpoint, {
+    const res = await platform.fetch(step.endpoint, {
       method: step.method,
       headers,
       body: context.input,
       agent: platform.getAgent?.(step.endpoint),
       signal: controller.signal,
+      size: maxResponseBytes,
     });
+    const body = res.body as Readable | null;
+    if (!res.ok) {
+      body?.destroy();
+      return res;
+    }
+    // node-fetch stops listening after the wire response ends; also cover any
+    // remaining work in its decoded response stream.
+    if (body) addAbortSignal(controller.signal, body);
+    context.output = await readResponseBody(res, maxResponseBytes);
+    return res;
   } catch (error) {
     if (deadlineExpired && !executionSignal?.aborted) throw new EndpointTimeoutError(timeoutMs);
+    if ((error as { type?: unknown })?.type === "max-size") {
+      throw new EndpointResponseTooLargeError(maxResponseBytes);
+    }
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -89,10 +135,5 @@ export async function requestEndpointMethodWithContext(
       headers["Content-Type"] = "text/plain;charset=UTF-8";
     }
   }
-  const res = await fetchOnce(step, headers, context, platform, executionSignal);
-  if (!res.ok) {
-    return res;
-  }
-  context.output = Buffer.from(await res.arrayBuffer());
-  return res;
+  return fetchOnce(step, headers, context, platform, executionSignal);
 }
