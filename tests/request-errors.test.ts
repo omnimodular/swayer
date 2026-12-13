@@ -6,7 +6,7 @@ import Event from "../src/events.js";
 import API from "../src/api.js";
 import type Communication from "../src/communication.js";
 import { pipelineFailureLog } from "../src/observability.js";
-import { requestFailure } from "../src/request-errors.js";
+import { EndpointResponseTooLargeError, requestFailure } from "../src/request-errors.js";
 import type Pipeline from "../src/pipeline.js";
 import type Platform from "../src/platform.js";
 import { PermanentDeliveryError } from "../src/delivery.js";
@@ -94,6 +94,30 @@ test("invalid and unknown errors do not leak raw messages or change retry classi
   );
   assert.doesNotMatch(JSON.stringify(unknown.warnings), /secret|hidden|private/);
   assert.match(requestFailure({ method: "GET", endpoint: "invalid secret" }, new Error("secret")), /<invalid endpoint>/);
+});
+
+test("oversized responses are permanent and safely reported", async () => {
+  const error = new FetchError(`content size at ${endpoint} over limit: secret`, "max-size");
+  const { result, calls, warnings } = await run(error);
+  const message = `POST endpoint https://example.test/process exceeded the response limit of ${16 * 1024 * 1024} bytes`;
+  assert.equal(result.status, 400);
+  assert.equal((result.error as { message: string }).message, message);
+  assert.equal(calls[1].url, "http://api/fail");
+  assert.equal(JSON.parse(calls[1].body!).failureReason, message);
+  assert.doesNotMatch(JSON.stringify(warnings), /secret|hidden|private/);
+});
+
+test("data URL payloads are redacted from response-limit errors and failure hooks", async () => {
+  const pipeline = job();
+  pipeline.steps = [{ method: "GET", endpoint: "data:text/plain,secret-payload" }];
+  const { platform, calls, warnings } = harness(new EndpointResponseTooLargeError(3));
+  const result = await processor(pipeline, platform);
+  const message = "GET endpoint data:<redacted> exceeded the response limit of 3 bytes";
+  assert.equal(result.status, 400);
+  assert.equal((result.error as { message: string }).message, message);
+  assert.equal(JSON.parse(calls[1].body!).failureReason, message);
+  const diagnostics = JSON.stringify({ error: result.error, failureReason: calls[1].body, warnings });
+  assert.doesNotMatch(diagnostics, /secret-payload|null<redacted>/);
 });
 
 test("other TLS certificate and handshake codes receive a safe TLS category", async () => {

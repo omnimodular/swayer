@@ -17,6 +17,7 @@ export function resolveTraceId(request: Pipeline): string | undefined {
 export function sanitizeEndpoint(endpoint: string): string {
   try {
     const url = new URL(endpoint);
+    if (url.protocol === "data:") return "data:<redacted>";
     return `${url.origin}${url.pathname}`;
   } catch {
     return "<invalid endpoint>";

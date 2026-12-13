@@ -10,6 +10,7 @@ namespace Event {
     return message.replace(/endpoint\s+(<invalid endpoint>|\S+)/g, (_match, endpoint: string) => {
       try {
         const url = new URL(endpoint);
+        if (url.protocol === "data:") return "endpoint data:<redacted>";
         url.username = "";
         url.password = "";
         url.search = "";

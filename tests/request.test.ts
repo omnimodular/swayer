@@ -1,5 +1,6 @@
 import { describe, test, mock } from "node:test";
 import assert from "node:assert";
+import { Readable } from "node:stream";
 import { Mock } from "node:test";
 import fetch, { Response } from "node-fetch";
 
@@ -21,6 +22,46 @@ describe("requestEndpointMethodWithContext", () => {
     const call = mockedFetch.mock.calls[0];
     assert.strictEqual(call.arguments[0], "$test");
     assert.strictEqual(call.arguments[1]?.method, "GET");
+    assert.strictEqual(call.arguments[1]?.size, 16 * 1024 * 1024);
+  });
+  test("applies and validates the configured response size limit", async () => {
+    const previous = process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES;
+    try {
+      for (const value of ["0", "-1", "1.5", "not-a-number"]) {
+        process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES = value;
+        const mockedFetch = mockFetch(200);
+        const platform = { fetch: mockedFetch } as unknown as Platform;
+        await assert.rejects(
+          requestEndpointMethodWithContext(createStep(), undefined, {} as ProcessorContext, platform),
+          /SWAYER_ENDPOINT_MAX_RESPONSE_BYTES must be a positive integer/,
+        );
+        assert.strictEqual(mockedFetch.mock.callCount(), 0);
+      }
+      process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES = "1024";
+      const mockedFetch = mockFetch(200);
+      const platform = { fetch: mockedFetch } as unknown as Platform;
+      await requestEndpointMethodWithContext(createStep(), undefined, {} as ProcessorContext, platform);
+      assert.strictEqual(mockedFetch.mock.calls[0].arguments[1]?.size, 1024);
+    } finally {
+      if (previous === undefined) delete process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES;
+      else process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES = previous;
+    }
+  });
+  test("enforces the response size limit for data URLs", async () => {
+    const previous = process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES;
+    process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES = "3";
+    try {
+      const context = {} as ProcessorContext;
+      const platform = { fetch } as Platform;
+      await assert.rejects(
+        requestEndpointMethodWithContext(createStep({ endpoint: "data:text/plain,hello" }), undefined, context, platform),
+        { name: "EndpointResponseTooLargeError" },
+      );
+      assert.strictEqual(context.output, undefined);
+    } finally {
+      if (previous === undefined) delete process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES;
+      else process.env.SWAYER_ENDPOINT_MAX_RESPONSE_BYTES = previous;
+    }
   });
   test("makes exactly one attempt when the endpoint call fails", async () => {
     const context = {} as ProcessorContext;
@@ -33,12 +74,14 @@ describe("requestEndpointMethodWithContext", () => {
 
     assert.strictEqual(mockedFetch.mock.callCount(), 1);
   });
-  test("should on failure have no output", async () => {
+  test("should on failure have no output and discard the unused body", async () => {
     const context = {} as ProcessorContext;
-    const mockedFetch = mockFetch(400, "$data");
+    const response = new Response("$data", { status: 400 });
+    const mockedFetch = mock.fn(async () => response);
     const platform = { fetch: mockedFetch } as unknown as Platform;
     await requestEndpointMethodWithContext(createStep(), undefined, context, platform);
     assert.ok(!context.output?.toString());
+    assert.strictEqual((response.body as Readable).destroyed, true);
   });
   test("should add top headers", async () => {
     const context = {} as ProcessorContext;
