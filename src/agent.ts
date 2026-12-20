@@ -1,29 +1,42 @@
 import http from "node:http";
 import https from "node:https";
+import type { Socket } from "node:net";
 
-/**
- * HTTP agent configuration to prevent "socket hang up" errors from keep-alive race conditions.
- *
- * The freeSocketTimeout (4s) must be shorter than the server's idle timeout to ensure
- * we close connections before the server does, preventing half-open connection issues.
- */
+const activeTimeoutMs = 30_000;
 const agentOptions: http.AgentOptions = {
   keepAlive: true,
   keepAliveMsecs: 1000, // TCP keep-alive probe interval
   maxSockets: 100, // Max concurrent connections per host
   maxFreeSockets: 10, // Max idle connections to keep
-  timeout: 30000, // Socket timeout (30s)
+  timeout: activeTimeoutMs,
   scheduling: "fifo", // Use first-in-first-out for better connection reuse
 };
 
-// Node 18+ supports freeSocketTimeout to close idle sockets before server does
-const httpAgentOptions = {
-  ...agentOptions,
-  freeSocketTimeout: 4000, // Close idle sockets after 4s (before server's typical 5-75s)
-};
+export function createAgents(idleTimeoutMs = 4000): { httpAgent: http.Agent; httpsAgent: https.Agent } {
+  function withIdleTimeout<T extends new (...args: any[]) => http.Agent>(Base: T) {
+    return class extends Base {
+      override keepSocketAlive(socket: Socket) {
+        // Node may reject reuse or choose a shorter timeout from the server's Keep-Alive header.
+        const keep = Boolean(super.keepSocketAlive(socket));
+        if (keep && (!socket.timeout || socket.timeout > idleTimeoutMs)) {
+          socket.setTimeout(idleTimeoutMs);
+        }
+        return keep;
+      }
 
-export const httpAgent = new http.Agent(httpAgentOptions);
-export const httpsAgent = new https.Agent(httpAgentOptions);
+      override reuseSocket(socket: Socket, request: http.ClientRequest) {
+        super.reuseSocket(socket, request);
+        socket.setTimeout(activeTimeoutMs);
+      }
+    };
+  }
+
+  const HttpAgent = withIdleTimeout(http.Agent);
+  const HttpsAgent = withIdleTimeout(https.Agent);
+  return { httpAgent: new HttpAgent(agentOptions), httpsAgent: new HttpsAgent(agentOptions) };
+}
+
+export const { httpAgent, httpsAgent } = createAgents();
 
 /**
  * Returns the appropriate agent based on URL protocol
